@@ -1,0 +1,294 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  rpi-aws-examples: fine-tune YOLOv8 and compile it for a Hailo-10H. A bucket for datasets and results, two
+  private image repositories, a CodeBuild project that builds the images, a SageMaker role, and a state machine
+  that trains and then compiles. Deployed by tools/hailo-setup; removed by tools/hailo-teardown.
+
+Parameters:
+  TrainImageTag:
+    Type: String
+    Default: none
+    Description: Tag of the training image in rpi-ex-hailo-train (hailo-setup sets it).
+  CompileImageTag:
+    Type: String
+    Default: none
+    Description: Tag of the compiler image in rpi-ex-hailo-compile (hailo-setup sets it).
+
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub rpi-ex-hailo-${AWS::AccountId}-${AWS::Region}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+          - Id: build-sources
+            Status: Enabled
+            Prefix: build/
+            ExpirationInDays: 7
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
+  TrainRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: rpi-ex-hailo-train
+      EmptyOnDelete: true
+      ImageScanningConfiguration: {ScanOnPush: true}
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"keep the last 3","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":3},"action":{"type":"expire"}}]}'
+
+  # Holds Hailo's Dataflow Compiler under the account owner's own licence: private, never shared.
+  CompileRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: rpi-ex-hailo-compile
+      EmptyOnDelete: true
+      ImageScanningConfiguration: {ScanOnPush: true}
+      LifecyclePolicy:
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"keep the last 3","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":3},"action":{"type":"expire"}}]}'
+
+  BuildLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/codebuild/rpi-ex-hailo-images
+      RetentionInDays: 30
+
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: rpi-ex-hailo-codebuild
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "${BuildLogs.Arn}"
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: [!Sub "${Bucket.Arn}/build/*", !Sub "${Bucket.Arn}/toolchain/*"]
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer,
+                         ecr:InitiateLayerUpload, ecr:UploadLayerPart, ecr:CompleteLayerUpload, ecr:PutImage]
+                Resource: [!GetAtt TrainRepository.Arn, !GetAtt CompileRepository.Arn]
+
+  # Builds one image per run: hailo-setup starts it with IMAGE=train or IMAGE=compile and the source zip.
+  Images:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: rpi-ex-hailo-images
+      Description: Builds the rpi-ex-hailo training and compiler images (rpi-aws-examples)
+      ServiceRole: !GetAtt BuildRole.Arn
+      Source:
+        Type: S3
+        Location: !Sub "${Bucket}/build/none.zip"   # hailo-setup gives the real one with each build
+        BuildSpec: buildspec.yaml
+      Artifacts: {Type: NO_ARTIFACTS}
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_LARGE
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: true   # Docker
+        EnvironmentVariables:
+          - {Name: BUCKET, Value: !Ref Bucket}
+          - {Name: TRAIN_REPO, Value: !GetAtt TrainRepository.RepositoryUri}
+          - {Name: COMPILE_REPO, Value: !GetAtt CompileRepository.RepositoryUri}
+      LogsConfig:
+        CloudWatchLogs: {Status: ENABLED, GroupName: !Ref BuildLogs}
+      TimeoutInMinutes: 90
+
+  # Runs the training and processing jobs: reads datasets, writes runs, pulls the two images.
+  SageMakerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: rpi-ex-hailo-sagemaker
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: sagemaker.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: jobs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: [!Sub "${Bucket.Arn}/datasets/*", !Sub "${Bucket.Arn}/runs/*"]
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "${Bucket.Arn}/runs/*"
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: [!GetAtt TrainRepository.Arn, !GetAtt CompileRepository.Arn]
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/sagemaker/*"
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition: {StringLike: {"cloudwatch:namespace": "/aws/sagemaker/*"}}
+
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: rpi-ex-hailo-states
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: states.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: jobs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [sagemaker:CreateTrainingJob, sagemaker:DescribeTrainingJob, sagemaker:StopTrainingJob,
+                         sagemaker:CreateProcessingJob, sagemaker:DescribeProcessingJob,
+                         sagemaker:StopProcessingJob, sagemaker:AddTags, sagemaker:ListTags]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:training-job/rpi-ex-hailo-*"
+                  - !Sub "arn:${AWS::Partition}:sagemaker:${AWS::Region}:${AWS::AccountId}:processing-job/rpi-ex-hailo-*"
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt SageMakerRole.Arn
+                Condition: {StringEquals: {"iam:PassedToService": sagemaker.amazonaws.com}}
+              # The .sync integrations watch the jobs through these managed EventBridge rules.
+              - Effect: Allow
+                Action: [events:PutTargets, events:PutRule, events:DescribeRule]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForSageMakerTrainingJobsRule"
+                  - !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctionsGetEventsForSageMakerProcessingJobsRule"
+
+  # Input (tools/hailo-train): {"run", "dataset", "size", "epochs", "trainInstanceType", "compileInstanceType"}.
+  # Output in s3://<bucket>/runs/<run>/: the training job's model.tar.gz, then output/ with model.zip,
+  # metrics.json and compile.log.
+  StateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: rpi-ex-hailo-train
+      RoleArn: !GetAtt StateMachineRole.Arn
+      DefinitionSubstitutions:
+        Bucket: !Ref Bucket
+        Role: !GetAtt SageMakerRole.Arn
+        TrainImage: !Sub "${TrainRepository.RepositoryUri}:${TrainImageTag}"
+        CompileImage: !Sub "${CompileRepository.RepositoryUri}:${CompileImageTag}"
+      Definition:
+        Comment: Fine-tune YOLOv8 on a dataset, then compile it for the Hailo-10H
+        StartAt: Train
+        States:
+          Train:
+            Type: Task
+            Resource: arn:aws:states:::sagemaker:createTrainingJob.sync
+            Parameters:
+              TrainingJobName.$: "States.Format('rpi-ex-hailo-{}-train', $.run)"
+              RoleArn: "${Role}"
+              AlgorithmSpecification: {TrainingImage: "${TrainImage}", TrainingInputMode: File}
+              HyperParameters:
+                size.$: $.size
+                epochs.$: $.epochs
+              InputDataConfig:
+                - ChannelName: dataset
+                  DataSource:
+                    S3DataSource:
+                      S3DataType: S3Prefix
+                      S3Uri.$: "States.Format('s3://${Bucket}/datasets/{}/', $.dataset)"
+                      S3DataDistributionType: FullyReplicated
+              OutputDataConfig:
+                S3OutputPath.$: "States.Format('s3://${Bucket}/runs/{}/', $.run)"
+              ResourceConfig:
+                InstanceCount: 1
+                InstanceType.$: $.trainInstanceType
+                VolumeSizeInGB: 30
+              StoppingCondition: {MaxRuntimeInSeconds: 14400}
+            ResultSelector:
+              model.$: $.ModelArtifacts.S3ModelArtifacts
+            ResultPath: $.train
+            Next: Compile
+          Compile:
+            Type: Task
+            Resource: arn:aws:states:::sagemaker:createProcessingJob.sync
+            Parameters:
+              ProcessingJobName.$: "States.Format('rpi-ex-hailo-{}-compile', $.run)"
+              RoleArn: "${Role}"
+              AppSpecification: {ImageUri: "${CompileImage}"}
+              ProcessingInputs:
+                - InputName: model
+                  S3Input:
+                    S3Uri.$: $.train.model
+                    LocalPath: /opt/ml/processing/input
+                    S3DataType: S3Prefix
+                    S3InputMode: File
+              ProcessingOutputConfig:
+                Outputs:
+                  - OutputName: output
+                    S3Output:
+                      S3Uri.$: "States.Format('s3://${Bucket}/runs/{}/output', $.run)"
+                      LocalPath: /opt/ml/processing/output
+                      S3UploadMode: EndOfJob
+              ProcessingResources:
+                ClusterConfig:
+                  InstanceCount: 1
+                  InstanceType.$: $.compileInstanceType
+                  VolumeSizeInGB: 30
+              StoppingCondition: {MaxRuntimeInSeconds: 7200}
+            ResultSelector:
+              output.$: "$.ProcessingOutputConfig.Outputs[0].S3Output.S3Uri"
+            ResultPath: $.compile
+            End: true
+
+Outputs:
+  Bucket:
+    Value: !Ref Bucket
+  StateMachine:
+    Value: !Ref StateMachine
+  TrainRepository:
+    Value: !GetAtt TrainRepository.RepositoryUri
+  CompileRepository:
+    Value: !GetAtt CompileRepository.RepositoryUri
+  BuildProject:
+    Value: !Ref Images

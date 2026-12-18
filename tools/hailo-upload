@@ -1,0 +1,39 @@
+#!/bin/bash
+# Check a YOLO-format dataset and upload it for training (run hailo-setup first).
+#
+#   hailo-upload DIR --name NAME [--region eu-west-2]
+#
+# DIR holds data.yaml (or classes.txt), images/ and labels/: sbc/hailo/README.md, "The dataset", has the rules.
+# Every rule is checked first, and every problem listed; nothing is uploaded until there are none. Then the
+# class names, images and labels, and nothing else, are zipped and uploaded as
+# s3://rpi-ex-hailo-<account>-<region>/datasets/NAME/dataset.zip, replacing any dataset of that name.
+# NAME: lower-case letters, digits and '-', up to 24 characters. Train on it with hailo-train NAME.
+set -euo pipefail
+# shellcheck source=tools/lib.sh
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
+
+usage() { sed -n '2,/^set /p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit "${1:-0}"; }
+dir="" name=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --name) name=$2; shift 2 ;;
+    --region) region=$2; shift 2 ;;
+    -h|--help) usage ;;
+    -*) usage 2 >&2 ;;
+    *) dir=$1; shift ;;
+  esac
+done
+need
+command -v python3 >/dev/null || die "python3 is not installed"
+[ -n "$dir" ] && [ -n "$name" ] || usage 2 >&2
+[ -d "$dir" ] || die "$dir: not a folder"
+[[ "$name" =~ ^[a-z0-9][a-z0-9-]{0,23}$ ]] || die "name '$name': lower-case letters, digits and '-', up to 24 characters"
+bucket=$(hailo_output Bucket)
+
+zip=$(mktemp)
+trap 'rm -f "$zip"' EXIT
+python3 -I "$TOOLS_DIR/../sbc/hailo/cloud/train/dataset.py" pack "$dir" "$zip" >&2 \
+  || die "the dataset breaks the rules above; nothing was uploaded"
+say "uploading $(( $(wc -c < "$zip") / 1048576 )) MB to s3://$bucket/datasets/$name/dataset.zip"
+aws_ s3 cp --only-show-errors "$zip" "s3://$bucket/datasets/$name/dataset.zip"
+say "uploaded. Next: hailo-train $name"

@@ -6,6 +6,12 @@
 *.wrapped
 # Registration folders from aws-iot-register (certificate and config.json), if made inside the repository
 rpi-ex-*/
+# Hailo's software and models: never in this repository (see sbc/hailo/README.md for how to get them)
+*.hef
+*.har
+*.whl
+*.deb
+*.alls
 # Build output
 build/
 work/

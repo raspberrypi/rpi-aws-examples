@@ -1,0 +1,27 @@
+# The rpi-ex.HailoModel component: one training run's model.zip (model.hef, labels.json, manifest.json), for
+# rpi-ex.HailoDetect. tools/hailo-deploy fills in MODEL_VERSION, MODEL_RUN and MODEL_ZIP_URI and publishes it: each
+# run deployed is a new version, so a deployment of an earlier version puts the earlier model back.
+RecipeFormatVersion: "2020-01-25"
+ComponentName: rpi-ex.HailoModel
+ComponentVersion: "MODEL_VERSION"
+ComponentDescription: "YOLOv8 compiled for the Hailo-10H, from training run MODEL_RUN."
+ComponentPublisher: rpi-aws-examples
+Manifests:
+  - Platform:
+      os: linux
+      runtime: "*"
+    Artifacts:
+      # Read from the bucket with the core's token-exchange role, which hailo-deploy allows to read it.
+      - Uri: "MODEL_ZIP_URI"
+        Unarchive: ZIP
+        Permission:
+          Read: ALL
+    # rpi-ex.HailoDetect finds the model through a link in this component's work folder, beside its own:
+    # Greengrass Lite cannot put another component's artefact path into a recipe. Then stay running: the app
+    # depends on this component (HARD: a new model restarts it), and Lite stops the app when this one stops.
+    Lifecycle:
+      run: |
+        set -e
+        test -r {artifacts:decompressedPath}/model/model.hef
+        ln -sfn {artifacts:decompressedPath}/model model
+        exec sleep infinity

@@ -1,0 +1,79 @@
+#!/bin/bash
+# Remove the cloud side of the Hailo example: everything hailo-setup, hailo-upload, hailo-train and hailo-deploy made.
+#
+#   hailo-teardown [--region eu-west-2]
+#
+# First the Greengrass part: the thing group rpi-ex-hailo's deployments, then the group (its cores remove the two
+# components when they leave it), every version of rpi-ex.HailoModel and rpi-ex.HailoDetect, and the read access
+# hailo-deploy gave the role rpi-ex-gg-tes. The cores themselves, and the role, belong to gg-core-teardown.
+# Then it stops any run still going, deletes everything in the bucket (datasets, the Dataflow Compiler wheel, every run's
+# models), then deletes the stack rpi-ex-hailo: the bucket, both image repositories with their images, the CodeBuild
+# project and its logs, the roles and the state machine. Also deletes the SageMaker jobs' log streams. SageMaker
+# keeps a record of each finished job, which costs nothing and cannot be deleted.
+set -euo pipefail
+# shellcheck source=tools/lib.sh
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
+
+usage() { sed -n '2,/^set /p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit "${1:-0}"; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --region) region=$2; shift 2 ;;
+    -h|--help) usage ;;
+    *) usage 2 >&2 ;;
+  esac
+done
+need
+account=$(account_id)
+
+group="${PREFIX}hailo"
+if group_arn=$(aws_ iot describe-thing-group --thing-group-name "$group" --query thingGroupArn --output text 2>/dev/null); then
+  for d in $(aws_ greengrassv2 list-deployments --target-arn "$group_arn" --history-filter ALL \
+               --query 'deployments[].deploymentId' --output text); do
+    aws_ greengrassv2 cancel-deployment --deployment-id "$d" >/dev/null 2>&1 || true
+    aws_ greengrassv2 delete-deployment --deployment-id "$d"
+    say "deployment $d: deleted"
+  done
+  for t in $(aws_ iot list-things-in-thing-group --thing-group-name "$group" --query 'things[]' --output text); do
+    aws_ iot remove-thing-from-thing-group --thing-group-name "$group" --thing-name "$t"
+    say "core $t: left $group"
+  done
+  aws_ iot delete-thing-group --thing-group-name "$group" >/dev/null
+  say "thing group $group: deleted"
+fi
+for c in rpi-ex.HailoDetect rpi-ex.HailoModel; do
+  for arn in $(aws_ greengrassv2 list-component-versions \
+                 --arn "arn:aws:greengrass:$(current_region):$account:components:$c" \
+                 --query 'componentVersions[].arn' --output text 2>/dev/null); do
+    aws_ greengrassv2 delete-component --arn "$arn"
+    say "component $c ${arn##*:}: deleted"
+  done
+done
+if aws_ iam delete-role-policy --role-name "$GG_ROLE" --policy-name "$GG_ROLE-hailo" 2>/dev/null; then
+  say "role $GG_ROLE: may no longer read the bucket"
+fi
+
+if ! aws_ cloudformation describe-stacks --stack-name "$HAILO_STACK" >/dev/null 2>&1; then
+  say "stack $HAILO_STACK: none in $(current_region)"
+else
+  machine=$(hailo_output StateMachine)
+  for arn in $(aws_ stepfunctions list-executions --state-machine-arn "$machine" --status-filter RUNNING \
+                 --query 'executions[].executionArn' --output text); do
+    aws_ stepfunctions stop-execution --execution-arn "$arn" >/dev/null
+    say "run ${arn##*:}: stopped"
+  done
+  bucket=$(hailo_output Bucket)
+  aws_ s3 rm --recursive --only-show-errors "s3://$bucket"
+  say "bucket $bucket: emptied"
+  aws_ cloudformation delete-stack --stack-name "$HAILO_STACK"
+  say "stack $HAILO_STACK: deleting"
+  aws_ cloudformation wait stack-delete-complete --stack-name "$HAILO_STACK"
+  say "stack $HAILO_STACK: deleted"
+fi
+
+for group in /aws/sagemaker/TrainingJobs /aws/sagemaker/ProcessingJobs; do
+  for stream in $(aws_ logs describe-log-streams --log-group-name "$group" --log-stream-name-prefix "${PREFIX}hailo-" \
+                    --query 'logStreams[].logStreamName' --output text 2>/dev/null); do
+    aws_ logs delete-log-stream --log-group-name "$group" --log-stream-name "$stream"
+  done
+done
+say "SageMaker job logs: deleted"

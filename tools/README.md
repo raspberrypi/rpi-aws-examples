@@ -8,6 +8,10 @@ Bash scripts you run on your own computer, with the [AWS CLI](https://docs.aws.a
 | `aws-iot-watch.py 'rpi/#'` | Prints the MQTT messages on a topic filter, using your AWS credentials (no device certificate). Needs [uv](https://docs.astral.sh/uv/), or Python with `awsiotsdk` | |
 | `gg-core-setup THING` | Greengrass core: the token-exchange role, role alias, core policy and thing group | `gg-core-teardown THING` |
 | `kvs-setup THING` | Kinesis Video Streams: the thing's video stream, the shared role `rpi-ex-kvs` (each thing may write only its own stream), its role alias and the `rpi-ex-kvs` policy. Writes `kvs.json` for the device | `kvs-teardown THING` |
+| `hailo-setup --dfc WHEEL` | The Hailo example's CloudFormation stack `rpi-ex-hailo`, the Dataflow Compiler wheel in its bucket, and its two images built in CodeBuild | `hailo-teardown` |
+| `hailo-upload DIR --name NAME` | Checks a YOLO dataset and uploads it | `hailo-teardown` |
+| `hailo-train NAME` | Trains and compiles a model from a dataset (SageMaker, through Step Functions) | `hailo-teardown` |
+| `hailo-deploy RUN THING` | Deploys a run's model and the detection app to a Greengrass core | `hailo-teardown` |
 | `kvs-hls-url THING` | Prints a URL that plays the thing's stream live (in Chrome or Safari, VLC or `ffplay`), using your AWS credentials | |
 
 Everything these scripts create in AWS starts with `rpi-ex-`, so you can always see what is there:
@@ -28,7 +32,7 @@ Every script takes `--region`; without it, the AWS CLI's configured Region is us
 4. Check: `aws sts get-caller-identity` prints your account and identity.
 5. Get this repository on your computer: `git clone https://github.com/raspberrypi/rpi-aws-examples.git`. The tools are in `rpi-aws-examples/tools/`.
 
-Your identity needs AWS IoT permissions to create and delete things, certificates and policies. The AWS managed policy `AWSIoTFullAccess` covers them all. For a narrower policy, the tools call: `iot:CreateThing`, `DescribeThing`, `DeleteThing`, `CreateCertificateFromCsr`, `DescribeCertificate`, `UpdateCertificate`, `DeleteCertificate`, `CreatePolicy`, `GetPolicy`, `DeletePolicy`, `ListPolicyVersions`, `DeletePolicyVersion`, `AttachPolicy`, `DetachPolicy`, `ListAttachedPolicies`, `ListTargetsForPolicy`, `AttachThingPrincipal`, `DetachThingPrincipal`, `ListThingPrincipals`, `DescribeEndpoint`; and `sts:GetCallerIdentity`. `aws-iot-watch.py` also needs `iot:Connect`, `iot:Subscribe` and `iot:Receive`. Greengrass (`gg-*`) needs more: IAM role creation and Greengrass permissions; see [../sbc/greengrass/README.md](../sbc/greengrass/README.md#permissions). So does Kinesis Video Streams (`kvs-*`); see [../sbc/kvs/README.md](../sbc/kvs/README.md#permissions).
+Your identity needs AWS IoT permissions to create and delete things, certificates and policies. The AWS managed policy `AWSIoTFullAccess` covers them all. For a narrower policy, the tools call: `iot:CreateThing`, `DescribeThing`, `DeleteThing`, `CreateCertificateFromCsr`, `DescribeCertificate`, `UpdateCertificate`, `DeleteCertificate`, `CreatePolicy`, `GetPolicy`, `DeletePolicy`, `ListPolicyVersions`, `DeletePolicyVersion`, `AttachPolicy`, `DetachPolicy`, `ListAttachedPolicies`, `ListTargetsForPolicy`, `AttachThingPrincipal`, `DetachThingPrincipal`, `ListThingPrincipals`, `DescribeEndpoint`; and `sts:GetCallerIdentity`. `aws-iot-watch.py` also needs `iot:Connect`, `iot:Subscribe` and `iot:Receive`. Greengrass (`gg-*`) needs more: IAM role creation and Greengrass permissions; see [../sbc/greengrass/README.md](../sbc/greengrass/README.md#permissions). So does Kinesis Video Streams (`kvs-*`); see [../sbc/kvs/README.md](../sbc/kvs/README.md#permissions). And the Hailo example (`hailo-*`); see [../sbc/hailo/README.md](../sbc/hailo/README.md#permissions).
 
 ## Policies
 

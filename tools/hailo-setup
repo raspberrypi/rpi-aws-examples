@@ -1,0 +1,119 @@
+#!/bin/bash
+# Set up the cloud side of the Hailo example: the stack rpi-ex-hailo and its two container images.
+#
+#   hailo-setup --dfc PATH/hailo_dataflow_compiler-X.Y.Z-py3-none-linux_x86_64.whl [--region eu-west-2]
+#
+# Deploys sbc/hailo/cloud/rpi-ex-hailo.yaml as the CloudFormation stack rpi-ex-hailo: a bucket, two private image
+# repositories, a CodeBuild project, a SageMaker role and the state machine rpi-ex-hailo-train. Uploads Hailo's
+# Dataflow Compiler wheel, your own download, to the bucket's toolchain/: it stays in your account, under your
+# licence. Then builds the training and compiler images with CodeBuild, about 15 minutes the first time.
+# Safe to rerun: an image whose sources have not changed is not built again. hailo-teardown removes it all.
+set -euo pipefail
+# shellcheck source=tools/lib.sh
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
+
+usage() { sed -n '2,/^set /p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit "${1:-0}"; }
+dfc=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dfc) dfc=$2; shift 2 ;;
+    --region) region=$2; shift 2 ;;
+    -h|--help) usage ;;
+    *) usage 2 >&2 ;;
+  esac
+done
+need
+command -v python3 >/dev/null || die "python3 is not installed"
+[ -n "$dfc" ] || usage 2 >&2
+[ -f "$dfc" ] || die "$dfc: no such file"
+wheel=$(basename "$dfc")
+[[ "$wheel" =~ ^hailo_dataflow_compiler-([0-9]+\.[0-9]+\.[0-9]+)-py3-none-linux_x86_64\.whl$ ]] \
+  || die "$wheel: expected hailo_dataflow_compiler-X.Y.Z-py3-none-linux_x86_64.whl, from the Hailo Developer Zone"
+dfc_version=${BASH_REMATCH[1]}
+[[ "$dfc_version" == 5.* ]] || die "DFC $dfc_version: the Hailo-10H needs the 5.x line"
+cloud=$(cd "$TOOLS_DIR/../sbc/hailo/cloud" && pwd)
+
+# Each image is tagged from a hash of its sources, so that a change makes a new image and no change reuses it.
+# Python's caches are left out, so that the hash is the same on every computer.
+src_files() { (cd "$cloud" && find "$@" -type f -not -path '*/__pycache__/*' | LC_ALL=C sort); }
+src_hash() { (cd "$cloud" && src_files "$@" | tr '\n' '\0' | xargs -0 sha256sum) | sha256sum | cut -c1-12; }
+train_tag=$(src_hash train)
+compile_tag="dfc-$dfc_version-$(src_hash compile)"
+
+say "stack $HAILO_STACK: deploying in $(current_region) (a minute or two the first time)"
+aws_ cloudformation deploy --stack-name "$HAILO_STACK" --template-file "$cloud/rpi-ex-hailo.yaml" \
+  --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset \
+  --parameter-overrides "TrainImageTag=$train_tag" "CompileImageTag=$compile_tag" >/dev/null
+bucket=$(hailo_output Bucket)
+say "stack $HAILO_STACK: ready, bucket $bucket"
+
+remote_size=$(aws_ s3api head-object --bucket "$bucket" --key "toolchain/$wheel" --query ContentLength \
+                --output text 2>/dev/null) || remote_size=""
+if [ "$remote_size" = "$(stat -c %s "$dfc" 2>/dev/null || stat -f %z "$dfc")" ]; then
+  say "toolchain/$wheel: already uploaded"
+else
+  say "toolchain/$wheel: uploading ($(( $(wc -c < "$dfc") / 1048576 )) MB)"
+  aws_ s3 cp --only-show-errors "$dfc" "s3://$bucket/toolchain/$wheel"
+fi
+
+image_exists() { aws_ ecr describe-images --repository-name "$1" --image-ids "imageTag=$2" >/dev/null 2>&1; }
+builds=()
+start_build() {  # image tag
+  if image_exists "${PREFIX}hailo-$1" "$2"; then
+    say "image ${PREFIX}hailo-$1:$2: exists"
+    return
+  fi
+  if [ -z "${source_key:-}" ]; then
+    source_key="build/source-$(src_hash buildspec.yaml train compile).zip"
+    local zip
+    zip=$(mktemp)
+    # Paths kept as they are (python3 -m zipfile -c would keep only each file's name).
+    (cd "$cloud" && src_files buildspec.yaml train compile \
+       | python3 -c 'import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as z:
+    for line in sys.stdin:
+        z.write(line.strip())' "$zip")
+    aws_ s3 cp --only-show-errors "$zip" "s3://$bucket/$source_key"
+    rm -f "$zip"
+  fi
+  local id
+  id=$(aws_ codebuild start-build --project-name "${PREFIX}hailo-images" \
+         --source-location-override "$bucket/$source_key" \
+         --environment-variables-override "name=IMAGE,value=$1" "name=TAG,value=$2" "name=DFC_WHEEL,value=$wheel" \
+         --query build.id --output text)
+  say "image ${PREFIX}hailo-$1:$2: building ($id)"
+  builds+=("$id")
+}
+start_build train "$train_tag"
+start_build compile "$compile_tag"
+
+if [ ${#builds[@]} -gt 0 ]; then
+  say "waiting for the builds (CodeBuild console: project ${PREFIX}hailo-images)"
+  while :; do
+    states=$(aws_ codebuild batch-get-builds --ids "${builds[@]}" --query 'builds[].[id,buildStatus,currentPhase]' \
+               --output text)
+    if ! grep -q IN_PROGRESS <<<"$states"; then break; fi
+    say "  $(date +%H:%M) $(awk '{split($1, a, ":"); printf "%s %s  ", a[2], $3}' <<<"$states")"
+    sleep 60
+  done
+  failed=$(awk '$2 != "SUCCEEDED" {print $1}' <<<"$states")
+  if [ -n "$failed" ]; then
+    for id in $failed; do
+      say "build $id failed. Its log:"
+      say "  aws logs tail /aws/codebuild/${PREFIX}hailo-images --log-stream-names ${id#*:} --region $(current_region)"
+    done
+    die "an image did not build"
+  fi
+  say "images: built"
+fi
+
+quota=$(aws_ service-quotas list-service-quotas --service-code sagemaker \
+          --query "Quotas[?QuotaName=='ml.g4dn.xlarge for training job usage'].Value" --output text 2>/dev/null) \
+  || quota=""
+if [ "${quota%.*}" = 0 ]; then
+  say ""
+  say "note: your SageMaker quota for ml.g4dn.xlarge training jobs is 0. Request 1 in the Service Quotas console"
+  say "(SageMaker → 'ml.g4dn.xlarge for training job usage'), or train on a CPU: hailo-train --instance-type ml.c5.4xlarge"
+fi
+say ""
+say "ready. Next: hailo-upload DIR --name NAME, then hailo-train NAME"

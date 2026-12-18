@@ -1,0 +1,22 @@
+# CodeBuild (project rpi-ex-hailo-images): builds one image and pushes it to its private repository.
+# tools/hailo-setup starts it with IMAGE (train or compile), TAG and, for the compiler, DFC_WHEEL: the name of the
+# Dataflow Compiler wheel the account owner uploaded to s3://$BUCKET/toolchain/.
+version: 0.2
+phases:
+  pre_build:
+    commands:
+      - case "$IMAGE" in train) REPO=$TRAIN_REPO ;; compile) REPO=$COMPILE_REPO ;; *) echo "IMAGE must be train or compile"; exit 1 ;; esac
+      - aws ecr get-login-password | docker login --username AWS --password-stdin "${REPO%%/*}"
+  build:
+    commands:
+      - |
+        set -e
+        if [ "$IMAGE" = compile ]; then
+          aws s3 cp --only-show-errors "s3://$BUCKET/toolchain/$DFC_WHEEL" compile/
+          docker build --build-arg "DFC_WHEEL=$DFC_WHEEL" -t "$REPO:$TAG" compile
+        else
+          docker build -t "$REPO:$TAG" train
+        fi
+  post_build:
+    commands:
+      - if [ "$CODEBUILD_BUILD_SUCCEEDING" = 1 ]; then docker push "$REPO:$TAG"; fi

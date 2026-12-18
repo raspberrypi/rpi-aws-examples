@@ -12,12 +12,13 @@ Instead of installing on a running Pi (the [quick start](../README.md)), build a
 | `rpi-aws-examples-client` | The `rpi-aws-hello` client and the AWS IoT Device SDK for Python, its unit enabled (it starts once the device has a certificate) |
 | `rpi-aws-examples-greengrass-classic` | A Java runtime and the Greengrass nucleus installer, pinned and signature-checked on the build host. Not set up as a core: `rpi-aws-gg-setup` does that on the device |
 | `rpi-aws-examples-greengrass-lite` | Greengrass Nucleus Lite from its release package, pinned and hash-checked on the build host; not started |
+| `rpi-aws-examples-hailo` | For the [Hailo example](../hailo/README.md), on a Pi 5 with the AI HAT+ 2: HailoRT, its driver (built for the image's kernel) and `hailo-models` from Raspberry Pi OS, picamera2, OpenCV, and the app's Python environment. Contains Hailo's proprietary HailoRT: don't publish images built with it without asking Hailo |
 
 The base layer runs the same `sbc/install.sh` as the quick start, so a Pi set up either way ends up the same.
 
 ## Configs
 
-One per board and mode in [config/](config/): `pi4-client`, `pi5-greengrass-classic`, `zero2w-greengrass-lite` and so on. Each config says at the top whether it has been tested on a real board.
+One per board and mode in [config/](config/): `pi4-client`, `pi5-greengrass-classic`, `zero2w-greengrass-lite` and so on. `pi5-greengrass-classic-hailo` and `pi5-greengrass-lite-hailo` add the Hailo layer, a third layer beside the nucleus's. Each config says at the top whether it has been tested on a real board.
 
 Every config logs in as `pi` with **your SSH key only**, and lets `pi` use `sudo` without a password (there is no password). That suits a desk setup; for a product, leave `user1sudo` out.
 

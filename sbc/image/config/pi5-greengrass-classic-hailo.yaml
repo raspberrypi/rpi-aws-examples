@@ -1,0 +1,24 @@
+# Raspberry Pi 5 with the AI HAT+ 2 (Hailo-10H), Raspberry Pi OS Trixie (minimal), with a Greengrass Classic core (Java nucleus), and the Hailo example (sbc/hailo).
+# Tested 2026-12-18 on a Pi 5 with the AI HAT+ 2 and Camera Module 3 (wrapped key): image built, booted, enrolled; the Hailo example deployed, the page and detections on MQTT.
+# Build: see sbc/image/README.md. Pass this repository and your SSH public key:
+#   -- IGconf_awsex_src=<repository> IGconf_ssh_pubkey_user1=<key.pub>
+device:
+  layer: rpi5
+  user1: pi
+  # Desk setup: pi may use sudo without a password (it has none; it logs in with the SSH key).
+  # A product image leaves this out.
+  user1sudo: nopasswd
+
+image:
+  layer: image-rpios
+  boot_part_size: 200%
+  root_part_size: 300%
+  name: rpi-aws-examples-pi5-greengrass-classic-hailo
+
+layer:
+  base: trixie-minbase
+  app: rpi-aws-examples-greengrass-classic
+  hailo: rpi-aws-examples-hailo
+
+ssh:
+  pubkey_only: y

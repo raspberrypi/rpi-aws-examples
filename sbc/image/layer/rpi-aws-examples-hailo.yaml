@@ -1,0 +1,65 @@
+# METABEGIN
+# X-Env-Layer-Name: rpi-aws-examples-hailo
+# X-Env-Layer-Category: app
+# X-Env-Layer-Desc: The Hailo example's device side, for a Pi 5 with the AI HAT+ 2
+#  (Hailo-10H): HailoRT, its PCIe driver (built with DKMS for the image's
+#  kernel) and hailo-models from Raspberry Pi OS, picamera2 and OpenCV, and the
+#  Python environment rpi-ex.HailoDetect runs with (sbc/hailo/install.sh).
+# X-Env-Layer-Version: 0.1.0
+# X-Env-Layer-Requires: rpi-aws-examples-base
+# X-Env-VarRequires: IGconf_awsex_src
+# METAEND
+---
+mmdebstrap:
+  # As sbc/hailo/install.sh installs them, except the driver (below). The driver's own postinst needs
+  # build-essential and the headers already installed.
+  packages:
+    - dkms
+    - build-essential
+    - linux-headers-rpi-2712
+    - h10-hailort
+    - python3-h10-hailort
+    - hailo-models
+    - python3-picamera2
+    - python3-opencv
+    - python3-venv
+  customize-hooks:
+    # The driver's postinst builds it with DKMS for the kernel "uname -r" reports, then loads it with modprobe.
+    # In an image build that is the build machine's kernel, and the maintainer scripts do not keep a PATH we
+    # set. So for the install only, dpkg-divert moves the real uname, modprobe and depmod aside and shims take
+    # their places: uname -r gives the image's kernel, modprobe does nothing (the module loads at the Pi's
+    # first boot), and depmod is given the image's kernel when no version is named. Then the real ones go
+    # back. Later kernels rebuild the driver through DKMS as usual.
+    - |-
+      set -eu
+      kver=$(ls $1/lib/modules | grep -- '-rpi-2712$' | sort -V | tail -1)
+      [ -n "$kver" ] && [ -d "$1/lib/modules/$kver/build" ] \
+        || { echo "hailo: no rpi-2712 kernel with headers in the image" >&2; exit 1; }
+      shims="/usr/bin/uname /usr/sbin/modprobe /usr/sbin/depmod"
+      for f in $shims; do
+        chroot $1 dpkg-divert --quiet --local --rename --divert "$f.rpi-ex-real" --add "$f"
+      done
+      printf '%s\n' '#!/bin/sh' "[ \"\$1\" = -r ] && { echo $kver; exit 0; }" \
+        'exec /usr/bin/uname.rpi-ex-real "$@"' > $1/usr/bin/uname
+      printf '%s\n' '#!/bin/sh' 'exit 0' > $1/usr/sbin/modprobe
+      # depmod is kmod, which acts on the name it is called by.
+      printf '%s\n' '#!/bin/bash' "case \" \$* \" in *\" $kver\"*) ;; *) set -- \"\$@\" $kver ;; esac" \
+        'exec -a depmod /usr/bin/kmod "$@"' > $1/usr/sbin/depmod
+      chmod 755 $1/usr/bin/uname $1/usr/sbin/modprobe $1/usr/sbin/depmod
+      rc=0
+      chroot $1 env DEBIAN_FRONTEND=noninteractive apt-get install -y -q h10-hailort-pcie-driver || rc=$?
+      for f in $shims; do
+        rm -f $1$f
+        chroot $1 dpkg-divert --quiet --local --rename --divert "$f.rpi-ex-real" --remove "$f"
+      done
+      [ "$rc" -eq 0 ] || { cat $1/var/log/hailort-pcie-driver.deb.log >&2; exit "$rc"; }
+      ls $1/lib/modules/$kver/updates/dkms/hailo1x_pci.ko* >/dev/null \
+        || { echo "hailo: the driver was not built for $kver" >&2; exit 1; }
+      # Every other kernel in the image with headers (none, normally) gets the driver too.
+      for k in $(ls $1/lib/modules); do
+        [ "$k" = "$kver" ] || [ ! -d "$1/lib/modules/$k/build" ] || chroot $1 dkms autoinstall -k "$k"
+      done
+    - mkdir -p $1/tmp/rpi-aws-examples && cp -r ${IGconf_awsex_src}/sbc $1/tmp/rpi-aws-examples/
+    # HOME: HailoRT, imported as a check, makes ~/.hailo; the build host's HOME is not in the chroot.
+    - chroot $1 env HOME=/root bash /tmp/rpi-aws-examples/sbc/hailo/install.sh --no-apt
+    - rm -rf $1/tmp/rpi-aws-examples $1/root/.hailo

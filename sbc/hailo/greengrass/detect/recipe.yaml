@@ -1,0 +1,60 @@
+# The rpi-ex.HailoDetect component: detect.py and its page, run with the Python environment sbc/hailo/install.sh
+# made (HailoRT, picamera2, OpenCV and the Device SDK from Raspberry Pi OS and PyPI); nothing is installed here.
+# tools/hailo-deploy uploads both files, fills in DETECT_VERSION, DETECT_PY_URI and INDEX_HTML_URI, and publishes it.
+RecipeFormatVersion: "2020-01-25"
+ComponentName: rpi-ex.HailoDetect
+ComponentVersion: "DETECT_VERSION"
+ComponentDescription: "The camera through a general and a fine-tuned YOLOv8 on the Hailo-10H: a web page on port 8080, and the count of each label to rpi/<thingName>/detections."
+ComponentPublisher: rpi-aws-examples
+ComponentDependencies:
+  rpi-ex.HailoModel:
+    VersionRequirement: ">=1.0.0"
+    DependencyType: HARD
+ComponentConfiguration:
+  DefaultConfiguration:
+    port: 8080
+    bind: "0.0.0.0"
+    scoreThreshold: 0.35
+    tunedScoreThreshold: 0.25
+    matchIou: 0.5
+    publishIntervalSeconds: 10
+    accessControl:
+      aws.greengrass.ipc.mqttproxy:
+        rpi-ex.HailoDetect:mqttproxy:1:
+          # As rpi-ex.Hello: the core's IoT policy narrows rpi/* to its own rpi/<thingName>/ topics.
+          policyDescription: Publish under rpi/ (the core's IoT policy allows only rpi/<thingName>/).
+          operations:
+            - aws.greengrass#PublishToIoTCore
+          resources:
+            - rpi/*
+Manifests:
+  - Platform:
+      os: linux
+      runtime: "*"
+    Artifacts:
+      - Uri: "DETECT_PY_URI"
+        Permission:
+          Read: OWNER
+      - Uri: "INDEX_HTML_URI"
+        Permission:
+          Read: OWNER
+    Lifecycle:
+      run:
+        # No shell braces here: Greengrass reads every {...} as one of its variables.
+        Script: |
+          py=/opt/rpi-aws-examples/hailo/venv/bin/python3
+          if [ ! -x "$py" ]; then
+            echo "rpi-ex.HailoDetect: no $py; run sudo sbc/hailo/install.sh on this Pi, or use the Hailo image" >&2
+            exit 1
+          fi
+          # rpi-ex.HailoModel links its model into its work folder, beside this one's (the working directory).
+          model=../rpi-ex.HailoModel/model
+          for i in $(seq 1 60); do [ -r "$model/model.hef" ] && break; sleep 1; done
+          if [ ! -r "$model/model.hef" ]; then
+            echo "rpi-ex.HailoDetect: no $model/model.hef from rpi-ex.HailoModel" >&2
+            exit 1
+          fi
+          exec "$py" -u {artifacts:path}/detect.py --model "$(readlink -f "$model")" \
+            --port {configuration:/port} --bind {configuration:/bind} \
+            --score-threshold {configuration:/scoreThreshold} --tuned-score-threshold {configuration:/tunedScoreThreshold} \
+            --match-iou {configuration:/matchIou} --publish-interval {configuration:/publishIntervalSeconds}

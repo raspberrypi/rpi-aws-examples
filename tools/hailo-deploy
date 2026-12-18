@@ -1,0 +1,102 @@
+#!/bin/bash
+# Deploy a training run's model, and the app that uses it, to a Greengrass core with the AI HAT+ 2.
+#
+#   hailo-deploy RUN THING [--region eu-west-2]
+#
+# RUN is a run hailo-train finished (its model.zip in runs/RUN/output/); THING is a core gg-core-setup made, on a
+# Pi prepared with sbc/hailo/install.sh (or the Hailo image). This:
+#   - allows the core's token-exchange role (rpi-ex-gg-tes) to read the models and components from the bucket;
+#   - publishes rpi-ex.HailoModel with RUN's model.zip, as a new version, and rpi-ex.HailoDetect (DETECT_VERSION
+#     below) from sbc/hailo/greengrass/detect, unless that version exists;
+#   - adds THING to the thing group rpi-ex-hailo, and deploys both to it. The group is the Hailo example's own, so
+#     this does not replace the hello deployment; each run of hailo-deploy replaces the previous one for the group.
+# Then open http://<the Pi's address>:8080/.
+set -euo pipefail
+# shellcheck source=tools/lib.sh
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
+
+DETECT_VERSION=1.0.3
+MODEL="rpi-ex.HailoModel"
+DETECT="rpi-ex.HailoDetect"
+
+usage() { sed -n '2,/^set /p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit "${1:-0}"; }
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --region) region=$2; shift 2 ;;
+    -h|--help) usage ;;
+    -*) usage 2 >&2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+need
+[ "${#args[@]}" -eq 2 ] || usage 2 >&2
+run=${args[0]} thing=${args[1]}
+valid_thing "$thing"
+[[ "$run" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || die "run '$run': not a run name hailo-train gave"
+here="$TOOLS_DIR/../sbc/hailo/greengrass"
+bucket=$(hailo_output Bucket)
+reg=$(current_region)
+account=$(account_id)
+
+aws_ s3api head-object --bucket "$bucket" --key "runs/$run/output/model.zip" >/dev/null 2>&1 \
+  || die "no runs/$run/output/model.zip: did hailo-train $run succeed? (hailo-train --follow $run)"
+aws_ greengrassv2 get-core-device --core-device-thing-name "$thing" >/dev/null 2>&1 \
+  || die "$thing is not a Greengrass core: set it up with gg-core-setup and rpi-aws-gg-setup first (a new core shows up a minute after its nucleus connects)"
+aws_ iam get-role --role-name "$GG_ROLE" >/dev/null 2>&1 || die "role $GG_ROLE not found: run gg-core-setup first"
+
+# The core fetches artefacts with the token-exchange role's credentials; the Classic nucleus first asks
+# for the bucket's Region.
+aws_ iam put-role-policy --role-name "$GG_ROLE" --policy-name "$GG_ROLE-hailo" --policy-document "$(cat <<JSON
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": "s3:GetObject",
+   "Resource": ["arn:aws:s3:::$bucket/runs/*/output/model.zip", "arn:aws:s3:::$bucket/components/*"]},
+  {"Effect": "Allow", "Action": "s3:GetBucketLocation", "Resource": "arn:aws:s3:::$bucket"}]}
+JSON
+)"
+say "role $GG_ROLE: may read the models and components in $bucket"
+
+# Publish a recipe (stdin) and wait until it can be deployed.
+publish() {  # name version
+  local arn="arn:aws:greengrass:$reg:$account:components:$1:versions:$2" state i
+  aws_ greengrassv2 create-component-version --inline-recipe "$(base64 -w0)" >/dev/null
+  for i in $(seq 1 40); do
+    state=$(aws_ greengrassv2 describe-component --arn "$arn" --query status.componentState --output text)
+    [ "$state" = DEPLOYABLE ] && { say "component $1 $2: published"; return; }
+    [ "$state" = FAILED ] && die "component $1 $2 failed: $(aws_ greengrassv2 describe-component --arn "$arn" --query status.message --output text)"
+    [ "$i" -lt 40 ] || die "component $1 $2 is still $state"
+    sleep 3
+  done
+}
+
+# The app: its files go to components/ in the bucket, at their version.
+if aws_ greengrassv2 describe-component --arn "arn:aws:greengrass:$reg:$account:components:$DETECT:versions:$DETECT_VERSION" >/dev/null 2>&1; then
+  say "component $DETECT $DETECT_VERSION: exists"
+else
+  prefix="s3://$bucket/components/$DETECT/$DETECT_VERSION"
+  aws_ s3 cp --only-show-errors "$here/detect/detect.py" "$prefix/detect.py"
+  aws_ s3 cp --only-show-errors "$here/detect/index.html" "$prefix/index.html"
+  sed -e "s|DETECT_VERSION|$DETECT_VERSION|" -e "s|DETECT_PY_URI|$prefix/detect.py|" \
+      -e "s|INDEX_HTML_URI|$prefix/index.html|" "$here/detect/recipe.yaml" | publish "$DETECT" "$DETECT_VERSION"
+fi
+
+# The model: each run deployed is the next version, 1.0.<n>.
+last=$(aws_ greengrassv2 list-component-versions --arn "arn:aws:greengrass:$reg:$account:components:$MODEL" \
+         --query 'componentVersions[].componentVersion' --output text 2>/dev/null | tr '\t' '\n' \
+         | sed -n 's/^1\.0\.\([0-9]*\)$/\1/p' | sort -n | tail -1)
+model_version="1.0.$(( ${last:--1} + 1 ))"
+sed -e "s|MODEL_VERSION|$model_version|" -e "s|MODEL_RUN|$run|" \
+    -e "s|MODEL_ZIP_URI|s3://$bucket/runs/$run/output/model.zip|" "$here/model/recipe.yaml" | publish "$MODEL" "$model_version"
+
+group="${PREFIX}hailo"
+aws_ iot describe-thing-group --thing-group-name "$group" >/dev/null 2>&1 \
+  || { aws_ iot create-thing-group --thing-group-name "$group" >/dev/null; say "thing group $group: created"; }
+aws_ iot add-thing-to-thing-group --thing-group-name "$group" --thing-name "$thing"
+group_arn=$(aws_ iot describe-thing-group --thing-group-name "$group" --query thingGroupArn --output text)
+components='{"'$MODEL'": {"componentVersion": "'$model_version'"},
+  "'$DETECT'": {"componentVersion": "'$DETECT_VERSION'", "configurationUpdate": {"reset": [""]}}}'
+id=$(aws_ greengrassv2 create-deployment --target-arn "$group_arn" --deployment-name "$group" \
+  --components "$components" --query deploymentId --output text)
+say "deployment $id: created for $group (model $model_version, run $run)"
+say "Follow it with: aws greengrassv2 list-effective-deployments --core-device-thing-name $thing"
+say "Then open http://<the Pi's address>:8080/"

@@ -17,6 +17,8 @@ KVS_ROLE="${PREFIX}kvs"
 KVS_ALIAS="${PREFIX}kvs-alias"
 # shellcheck disable=SC2034
 KVS_POLICY="${PREFIX}kvs"
+# shellcheck disable=SC2034
+HAILO_STACK="${PREFIX}hailo"
 TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -83,3 +85,12 @@ thing_certs() { aws_ iot list-thing-principals --thing-name "$1" --query 'princi
 # SHA-256 of a public key (DER), from a CSR or a certificate in PEM.
 pubkey_hash_csr() { openssl req -in "$1" -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1; }
 pubkey_hash_cert() { openssl x509 -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1; }
+
+# An output of the Hailo example's stack (hailo-setup), such as Bucket or StateMachine.
+hailo_output() {  # key
+  local v
+  v=$(aws_ cloudformation describe-stacks --stack-name "$HAILO_STACK" \
+        --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text 2>/dev/null) || v=""
+  [ -n "$v" ] && [ "$v" != None ] || die "stack $HAILO_STACK not found in $(current_region): run hailo-setup first"
+  echo "$v"
+}

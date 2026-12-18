@@ -13,6 +13,8 @@
 # The nucleus software comes from the image when the image layer installed it, otherwise it is downloaded
 # here (pinned below). --install-only installs the software and stops (the image layers use this).
 # Returns once the nucleus has connected to AWS IoT.
+# If /etc/rpi-aws-examples/component-groups exists (sbc/hailo/install.sh writes it), the components' user also
+# joins each group it lists, one per line: video, for the camera. Never rpi-ex, the group that reads the key.
 # --remove stops the nucleus and deletes the core's own state (its configuration, deployed components and
 # their units), keeping the nucleus software, so the Pi can be set up again as a new core.
 set -euo pipefail
@@ -32,6 +34,16 @@ say() { echo "$*" >&2; }
 
 # The Lite package's own units. Its postinst enables them all, and its sockets start at boot (sockets.target)
 # even with no configuration; they stay disabled until this Pi is set up as a core.
+# Supplementary groups for the components' user, from the component-groups file, if another example wrote it.
+component_groups() {  # user
+  local g
+  [ -f "$DIR/component-groups" ] || return 0
+  while read -r g; do
+    [ -n "$g" ] && [ "$g" != rpi-ex ] || continue
+    if getent group "$g" >/dev/null; then usermod -aG "$g" "$1"; else say "component-groups: no group $g"; fi
+  done < "$DIR/component-groups"
+}
+
 lite_units() { dpkg -L aws-greengrass-lite | sed -n 's|^/.*/systemd/system/\(ggl\.[^/]*\)$|\1|p'; }
 
 remove() {
@@ -151,10 +163,12 @@ EOF
   java -Droot="$CLASSIC_ROOT" -Dlog.store=FILE -jar "$CLASSIC_INSTALLER/lib/Greengrass.jar" \
     --init-config "$cfg" --component-default-user ggc_user:ggc_group --setup-system-service true >/dev/null
   rm -f "$cfg"
+  component_groups ggc_user
   connected() { grep -qs "Successfully connected to AWS IoT Core" "$CLASSIC_ROOT"/logs/greengrass.log; }
   where="$CLASSIC_ROOT/logs/greengrass.log"
 else
   usermod -aG rpi-ex ggcore
+  component_groups gg_component
   grep -qw rpi-ex <<<"$(id -nG gg_component)" && die "gg_component must not be in group rpi-ex"
   cat > /etc/greengrass/config.yaml <<EOF
 ---

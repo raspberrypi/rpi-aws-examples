@@ -1,0 +1,87 @@
+#!/bin/bash
+# Fine-tune YOLOv8 on an uploaded dataset and compile it for the Hailo-10H (run hailo-upload first).
+#
+#   hailo-train NAME [--size n|s] [--epochs 50] [--instance-type ml.g4dn.xlarge]
+#                    [--compile-instance-type ml.c5.4xlarge] [--wait] [--region eu-west-2]
+#   hailo-train --follow RUN [--region eu-west-2]
+#
+# Starts a run of the state machine rpi-ex-hailo-train: a SageMaker training job (about 10 minutes on a GPU for a
+# few hundred images; --instance-type ml.c5.4xlarge trains on a CPU, about 3 times as long), then a processing
+# job that compiles the model (about 15 minutes). Each run is named NAME-<date and time>. The results are in
+# s3://rpi-ex-hailo-<account>-<region>/runs/RUN/output/: model.zip (for hailo-deploy), metrics.json, compile.log.
+# --wait, or --follow RUN later, prints progress until the run ends, then the scores or the reason it failed.
+set -euo pipefail
+# shellcheck source=tools/lib.sh
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
+
+usage() { sed -n '2,/^set /p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit "${1:-0}"; }
+name="" run="" size=n epochs=50 train_type=ml.g4dn.xlarge compile_type=ml.c5.4xlarge wait=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --size) size=$2; shift 2 ;;
+    --epochs) epochs=$2; shift 2 ;;
+    --instance-type) train_type=$2; shift 2 ;;
+    --compile-instance-type) compile_type=$2; shift 2 ;;
+    --wait) wait=1; shift ;;
+    --follow) run=$2; wait=1; shift 2 ;;
+    --region) region=$2; shift 2 ;;
+    -h|--help) usage ;;
+    -*) usage 2 >&2 ;;
+    *) name=$1; shift ;;
+  esac
+done
+need
+machine=$(hailo_output StateMachine)
+bucket=$(hailo_output Bucket)
+
+if [ -z "$run" ]; then
+  [ -n "$name" ] || usage 2 >&2
+  [[ "$size" =~ ^[ns]$ ]] || die "--size must be n or s"
+  [[ "$epochs" =~ ^[1-9][0-9]{0,2}$ ]] || die "--epochs must be from 1 to 999"
+  aws_ s3api head-object --bucket "$bucket" --key "datasets/$name/dataset.zip" >/dev/null 2>&1 \
+    || die "no dataset $name: upload it with hailo-upload DIR --name $name"
+  run="$name-$(date -u +%y%m%d%H%M%S)"
+  input=$(printf '{"run":"%s","dataset":"%s","size":"%s","epochs":"%s","trainInstanceType":"%s","compileInstanceType":"%s"}' \
+            "$run" "$name" "$size" "$epochs" "$train_type" "$compile_type")
+  aws_ stepfunctions start-execution --state-machine-arn "$machine" --name "$run" --input "$input" >/dev/null
+  say "run $run: started (yolov8$size, $epochs epochs, training on $train_type)"
+fi
+execution="${machine/:stateMachine:/:execution:}:$run"
+say "console: https://$(current_region).console.aws.amazon.com/states/home?region=$(current_region)#/v2/executions/details/$execution"
+if [ "$wait" -eq 0 ]; then
+  say "follow it with: hailo-train --follow $run"
+  exit 0
+fi
+
+job_status() {  # train|compile
+  if [ "$1" = train ]; then
+    aws_ sagemaker describe-training-job --training-job-name "${PREFIX}hailo-$run-train" \
+      --query '[TrainingJobStatus, SecondaryStatus]' --output text 2>/dev/null
+  else
+    aws_ sagemaker describe-processing-job --processing-job-name "${PREFIX}hailo-$run-compile" \
+      --query 'ProcessingJobStatus' --output text 2>/dev/null
+  fi
+}
+while :; do
+  status=$(aws_ stepfunctions describe-execution --execution-arn "$execution" --query status --output text)
+  [ "$status" = RUNNING ] || break
+  compile=$(job_status compile) || compile=""
+  if [ -n "$compile" ]; then
+    say "  $(date +%H:%M) compiling: $compile"
+  else
+    say "  $(date +%H:%M) training: $(job_status train | tr '\t' ' ' || echo starting)"
+  fi
+  sleep 60
+done
+
+if [ "$status" != SUCCEEDED ]; then
+  say "run $run: $status"
+  aws_ stepfunctions describe-execution --execution-arn "$execution" --query '[error, cause]' --output text >&2 || true
+  say "the jobs' logs: CloudWatch → Log groups → /aws/sagemaker/TrainingJobs and /aws/sagemaker/ProcessingJobs,"
+  say "streams starting ${PREFIX}hailo-$run"
+  exit 1
+fi
+say "run $run: succeeded. On the validation images:"
+aws_ s3 cp --only-show-errors "s3://$bucket/runs/$run/output/metrics.json" - >&2
+say ""
+say "model: s3://$bucket/runs/$run/output/model.zip. Next: hailo-deploy $run THING"

@@ -30,6 +30,11 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/ruff"
           "$RUNNER_TEMP/ruff/bin/pip" install --quiet --only-binary :all: --require-hashes -r .github/ruff.txt
           "$RUNNER_TEMP/ruff/bin/ruff" check --line-length 120 --extend-exclude Pi5AWSExample.py .
+      - name: cfn-lint
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cfn-lint"
+          "$RUNNER_TEMP/cfn-lint/bin/pip" install --quiet --only-binary :all: --require-hashes -r .github/cfn-lint.txt
+          git ls-files '*.yaml' | xargs grep -l '^AWSTemplateFormatVersion' | xargs "$RUNNER_TEMP/cfn-lint/bin/cfn-lint"
 
   pico:
     runs-on: ubuntu-latest
