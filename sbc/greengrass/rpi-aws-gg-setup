@@ -155,7 +155,7 @@ EOF
   where="$CLASSIC_ROOT/logs/greengrass.log"
 else
   usermod -aG rpi-ex ggcore
-  id -nG gg_component | grep -qw rpi-ex && die "gg_component must not be in group rpi-ex"
+  grep -qw rpi-ex <<<"$(id -nG gg_component)" && die "gg_component must not be in group rpi-ex"
   cat > /etc/greengrass/config.yaml <<EOF
 ---
 system:
@@ -173,7 +173,10 @@ services:
       iotDataEndpoint: "$endpoint"
       iotRoleAlias: "$alias"
 EOF
-  # After the package's own drop-in, so it wins: components run as gg_component, which cannot read the key.
+  # Components run as gg_component, which cannot read the key. The package's postinst writes its own drop-in,
+  # greengrass-lite.yaml, with posixUser ggcore (which can), and Lite reads config.d in directory order, not
+  # sorted, so which of two drop-ins wins varies from one card to the next: set the user in both. (The
+  # package's postinst writes its drop-in again when it is reinstalled; then run this again.)
   cat > /etc/greengrass/config.d/zz-rpi-aws-examples.yaml <<'EOF'
 ---
 services:
@@ -182,6 +185,12 @@ services:
       runWithDefault:
         posixUser: "gg_component:gg_component"
 EOF
+  if [ -f /etc/greengrass/config.d/greengrass-lite.yaml ]; then
+    sed -i -E 's/^([[:space:]]*posixUser:[[:space:]]*).*/\1"gg_component:gg_component"/' \
+      /etc/greengrass/config.d/greengrass-lite.yaml
+  fi
+  grep -rhE '^[[:space:]]*posixUser:' /etc/greengrass/config.d | grep -v 'gg_component:gg_component' >/dev/null \
+    && die "a drop-in in /etc/greengrass/config.d runs components as another user"
   # shellcheck disable=SC2046
   systemctl enable greengrass-lite.target $(lite_units) >/dev/null 2>&1
   systemctl restart greengrass-lite.target
